@@ -1,0 +1,142 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create Android project
+        run: |
+          mkdir -p p/app/src/main/python p/app/src/main/java/com/kontho/app
+          cp app.py p/app/src/main/python/app.py
+          cat > p/settings.gradle <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          E
+          cat > p/build.gradle <<'E'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'com.chaquo.python' version '16.0.0' apply false
+          }
+          E
+          cat > p/app/build.gradle <<'E'
+          plugins { id 'com.android.application'; id 'com.chaquo.python' }
+          android {
+              namespace 'com.kontho.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.kontho.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+          }
+          chaquopy { defaultConfig { version = "3.11" } }
+          E
+          cat > p/app/src/main/AndroidManifest.xml <<'E'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <application android:name="com.chaquo.python.android.PyApplication"
+                android:label="কণ্ঠঘর" android:usesCleartextTraffic="true"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          E
+          cat > p/app/src/main/java/com/kontho/app/MainActivity.java <<'E'
+          package com.kontho.app;
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import com.chaquo.python.Python;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private static boolean started;
+              private WebView web;
+              private ValueCallback<Uri[]> picker;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (!started) {
+                      started = true;
+                      new Thread(() -> Python.getInstance().getModule("app")).start();
+                  }
+                  requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 1);
+                  web = new WebView(this);
+                  web.setFitsSystemWindows(true);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(this, "Saver");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                          if (r.isForMainFrame()) v.postDelayed(() -> v.loadUrl("http://127.0.0.1:8000/"), 700);
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public void onPermissionRequest(PermissionRequest r) { r.grant(r.getResources()); }
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          startActivityForResult(p.createIntent(), 2);
+                          return true;
+                      }
+                  });
+                  web.setDownloadListener((url, ua, cd, mime, len) -> web.evaluateJavascript(
+                      "fetch('" + url + "').then(r=>r.blob()).then(b=>{const f=new FileReader();"
+                      + "f.onload=()=>Saver.save(f.result.split(',')[1]);f.readAsDataURL(b)})", null));
+                  setContentView(web);
+                  web.loadUrl("http://127.0.0.1:8000/");
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  if (code == 2 && picker != null) {
+                      picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                      picker = null;
+                  }
+              }
+
+              @JavascriptInterface public void save(String base64) {
+                  String message = "Downloads ফোল্ডারে সেভ হয়েছে";
+                  try {
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.MediaColumns.DISPLAY_NAME, "voice-" + System.currentTimeMillis() + ".mp3");
+                      v.put(MediaStore.MediaColumns.MIME_TYPE, "audio/mpeg");
+                      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          out.write(Base64.decode(base64, Base64.DEFAULT));
+                      }
+                  } catch (Exception e) { message = "সেভ হয়নি: " + e.getMessage(); }
+                  String text = message;
+                  runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+              }
+          }
+          E
+      - name: Build
+        run: gradle -p p assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kontho-apk
+          path: p/app/build/outputs/apk/debug/app-debug.apk
